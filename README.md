@@ -3,6 +3,22 @@ This project uses packer, open tofu, and Ansible in order to provision 3 VMs on 
 hypervisor, and install a Kubernetes cluster across all 3. This is not a k3s, it is a full
 k8s installation, though it is only 1 Control Plane + 2 Worker nodes
 
+TL;DR:
+
+```mermaid
+flowchart TD
+  C[Client] -->|MetalLB ARP/L2 pool| N
+  subgraph worker[Worker node - role=app]
+    N[Worker node NIC, elected by MetalLB]
+    KP[kube-proxy iptables DNAT]
+    E[Envoy pod<br/>Gateway web-gateway, port 80]
+    NG[nginx pod :8080]
+    N --> 
+    KP -->
+    E -->|HTTPRoute nginx<br/>via Service endpoints| NG
+  end
+```
+
 ## Requirements
 - Working Proxmox hypervisor with 4 cores and 100gb free drive space
 - Docker desktop/podman
@@ -30,11 +46,51 @@ vm
 3. ```cd /work/ansible```
 4. ```ansible-playbook playbooks/k8s-init/main.yml```
 6. ```kubectl get nodes -o wide``` should show your control-plane and 2 worker nodes
-7. ```curl -sv http://{IP_FROM_YOUR_METALLB_POOL}``` will return a 404 because there's nothing
-  on the other side of the gateway, but that's an answer on HTTP
+7. ```curl -sv http://{IP_FROM_YOUR_METALLB_POOL}``` will pull the the static 200 OK page from nginx
+
 ## Kubernetes Configuration
 - CRI: containerd
 - CNI: flannel
+- GatewayAPI: Envoy
+- External Load Balancer (on-prem only): MetalLB
+
+## Networking
+### External Load Balancer (on-prem only)
+On prem does not come with an external load balancer. MetalLB handles
+this in two modes: l2/ARP reservations or BGP. Given a true isolated
+virtual bridge network and a dedicated 802.1Q device, BGP would let
+the MetalLB service request/reserve IP addresses. That's a bit heavy
+for this project, so it's simple ARP broadcasts and reservations.
+
+### Gateway API
+We use Envoy as our Gateway API service in k8s. There are 2 specific
+things Envoy does in this project: externalTrafficPolicy = local and
+HTTPRoute/TLSRoute (eventually).
+
+#### externalTrafficPolicy: local
+By setting this policy, the GatewayAPI service will never advertise
+an IP to the MetalLB load balancer unless the Envoy pods are running
+on the node. With taints/nodeAffinity configuration, the Envoy
+service never runs on a control-plane or storage node, preventing
+any east/west traffic across the cluster.
+
+#### HTTPRoute/TLSRoute
+Currently the Nginx reverse proxy only works over HTTPRoute (:80/:8080).
+Eventually, this Nginx reverse proxy will serve as a SNI/L4 router
+for various web services running their own TLS certificates, and
+the GatewayAPI must serve traffic over TLSRoute in order to allow the
+Nginx pods to run in SNI/L4 mode.
+
+### k8s services
+- MetalLB: external load balancing, ARP broadcast only
+  - No service ports
+  - Runs as a daemonSet on every node
+- GatewayAPI: port 80, port 443 (planned)
+  - Taints/nodeAffinity puts them on worker nodes only
+  - xternalTrafficPolicy: local enforces that only these nodes
+    get elected by MetalLB to answer traffic
+- Nginx: port :8080
+  - This is a dummy place holder web app for right now
 
 ## Build stack
 - Packer
@@ -74,5 +130,7 @@ It generates the configuration files, stores the token, copies the token to each
 variable, and then pulls down the config file to power the user's kubectl calls from the toolbox. 
 
 ## TODO
-### Gateway + HTTPRoute
-### Nginx web server
+### Forgejo LXC
+### Flux
+### Web app
+### Redirect layer

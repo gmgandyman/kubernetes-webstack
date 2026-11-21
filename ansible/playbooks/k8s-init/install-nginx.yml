@@ -1,0 +1,46 @@
+---
+# Runs on the toolbox itself (the ansible control node here, not a cluster node) - it
+# already has helm/kubectl on its PATH and KUBECONFIG=/work/.kube/config set, which
+# fetch-kubeconfig.yml just populated.
+# There's a configMap in the nginx-overrides that will run before the helm upgrade,
+# and it needs the nginx namespace BEFORE it runs, so the previous task has to be above
+- name: Install Nginx reverse proxy
+  hosts: localhost
+  connection: local
+  tasks:
+    # We're going to need a namespace setup across the following tasks first
+    - name: Create Nginx namespace
+      ansible.builtin.shell: kubectl apply -f -
+      args:
+        stdin: |
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: {{ lookup( 'env', 'NGINX_POD_NAMESPACE' ) }}
+      register: ns_apply
+      changed_when: "'unchanged' not in ns_apply.stdout"
+
+    # We have to laod the ConfigMap first, or the following pods will sit in ContainerCreating on a FailedMount.
+    # The name here has to match staticSiteConfigmap in nginx-overrides.yaml.
+    - name: Apply static site ConfigMap
+      ansible.builtin.shell: kubectl apply -f -
+      args:
+        stdin: "{{ lookup( 'template', '/work/k8s/pods/nginx/static-site.yaml.j2' ) }}"
+      register: static_site_apply
+      changed_when: "'unchanged' not in static_site_apply.stdout"
+
+    - name: Install/upgrade Nginx
+      ansible.builtin.command: >
+        helm upgrade --install nginx oci://registry-1.docker.io/bitnamicharts/nginx
+        --version {{ lookup('env', 'NGINX_CHART_VERSION') }}
+        --namespace {{ lookup('env', 'NGINX_POD_NAMESPACE') }}
+        --wait
+        --timeout 2m
+        -f /work/k8s/pods/nginx/nginx-overrides.yaml
+
+    - name: Apply Nginx HTTPRoute
+      ansible.builtin.shell: kubectl apply -f -
+      args:
+        stdin: "{{ lookup( 'template', '/work/k8s/pods/nginx/httproute.yaml.j2' ) }}"
+      register: httproute_apply
+      changed_when: "'unchanged' not in httproute_apply.stdout"

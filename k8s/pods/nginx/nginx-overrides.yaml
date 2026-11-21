@@ -1,0 +1,36 @@
+---
+# See the `helm show readme oci://registry-1.docker.io/bitnamicharts/nginx` for what
+# these values override.
+#
+# Every node in this cluster repels untolerated pods: join-nodes.yml registers
+# workers/storage with role=<node_role>:NoSchedule (app and db respectively) and the
+# control plane keeps its own node-role.kubernetes.io/control-plane taint. The chart
+# ships empty tolerations, so without these the certgen pre-install hook Job and the
+# controller Deployment sit Pending until helm's --wait gives up with
+# "Job in progress / context deadline exceeded".
+#
+# role=app puts both on a worker, the same node the envoy proxy pods land on. Those are
+# a separate concern, configured by the EnvoyProxy CR in envoy-proxy-cr.yaml.j2 - this
+# file only covers the pods the chart itself creates.
+
+# Overcome worker node taint
+tolerations:
+  - key: role
+    operator: Equal
+    value: app
+    effect: NoSchedule
+
+# Then force it on worker nodes
+nodeAffinityPreset:
+  type: hard
+  key: role
+  values:
+    - app
+
+# Fake a static site, NOTE THAT THIS NEEDS A NAMESPACE SETUP FIRST
+staticSiteConfigmap: nginx-static-site
+
+# Default service for nginx is LoadBalancer. This would pull an IP from metalLB, but we don't want that.
+# Use a CluderIP so we can just have an internal IP only the cluster can see
+service:
+  type: ClusterIP

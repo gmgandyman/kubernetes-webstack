@@ -1,0 +1,14 @@
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: nginx
+  namespace: {{ lookup( 'env', 'NGINX_POD_NAMESPACE' ) }}
+spec:
+  parentRefs:
+    - name: web-gateway
+      namespace: {{ lookup( 'env', 'ENVOY_GATEWAY_NAMESPACE') }}
+  rules:
+    - backendRefs:
+      - name: nginx
+        port: 80    # This will map from 80 -> 8080 (that's the default from the helm chart for nginx)

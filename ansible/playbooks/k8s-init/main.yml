@@ -13,3 +13,9 @@
   ansible.builtin.import_playbook: install-envoy.yml
   tags:
     - gateway
+
+- name: Installing Nginx reverse proxy
+  ansible.builtin.import_playbook: install-nginx.yml
+  tags:
+    - reverse-proxy
+
