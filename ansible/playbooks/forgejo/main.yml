@@ -1,0 +1,211 @@
+---
+# Secrets (SECRET_KEY, INTERNAL_TOKEN) are generated once on the VM by forgejo itself and
+# referenced from app.ini by file, so they never touch this repo. The admin password is generated
+# on first run and kept under keys/ (gitignored) on the machine running Ansible.
+- name: Install Forgejo
+  hosts: forgejo
+  become: true
+  vars:
+    forgejo_version: "{{ lookup('env', 'FORGEJO_VERSION') }}"
+    forgejo_admin_user: "{{ lookup('env', 'FORGEJO_ADMIN_USER') }}"
+    forgejo_admin_email: "{{ lookup('env', 'FORGEJO_ADMIN_EMAIL') }}"
+    forgejo_admin_password: "{{ lookup('ansible.builtin.password', playbook_dir + '/../../../keys/forgejo/admin_password length=24 chars=ascii_letters,digits') }}"
+    forgejo_url: "https://codeberg.org/forgejo/forgejo/releases/download/v{{ forgejo_version }}/forgejo-{{ forgejo_version }}-linux-amd64"
+    forgejo_http_port: 3000
+    forgejo_ssh_port: 2222   # 22 belongs to sshd
+    forgejo_work_dir: /var/lib/forgejo  # runtime data
+    forgejo_config_dir: /etc/forgejo
+    forgejo_cli: "/usr/local/bin/forgejo --config {{ forgejo_config_dir }}/app.ini --work-path {{ forgejo_work_dir }}"
+
+  pre_tasks:
+    - name: Check the required .env variables are set
+      ansible.builtin.assert:
+        that:
+          - forgejo_version | length > 0  # a | function = function( a )
+          - forgejo_admin_user | length > 0
+          - forgejo_admin_email | length > 0
+        fail_msg: FORGEJO_VERSION, FORGEJO_ADMIN_USER and FORGEJO_ADMIN_EMAIL must be set in toolbox/.env
+      run_once: true  # we don't need to run this for multiple hosts
+
+  tasks:
+    - name: Install git
+      ansible.builtin.apt:
+        name: git
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Create the git system user
+      ansible.builtin.user:
+        name: git
+        system: true
+        shell: /bin/bash
+        home: "{{ forgejo_work_dir }}"
+        create_home: false
+        comment: Forgejo
+
+    - name: Create Forgejo directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner }}"
+        group: git
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: "{{ forgejo_work_dir }}", owner: git, mode: "0750" }
+        - { path: "{{ forgejo_work_dir }}/custom", owner: git, mode: "0750" } # overrides
+        - { path: "{{ forgejo_work_dir }}/data", owner: git, mode: "0750" } # SQLlite db
+        - { path: "{{ forgejo_work_dir }}/log", owner: git, mode: "0750" }
+        - { path: "{{ forgejo_config_dir }}", owner: root, mode: "0750" }
+
+    - name: Download the Forgejo binary
+      ansible.builtin.get_url:
+        url: "{{ forgejo_url }}"
+        checksum: "sha256:{{ forgejo_url }}.sha256"
+        dest: /usr/local/bin/forgejo
+        owner: root
+        group: root
+        mode: "0755"
+      notify: Restart forgejo
+
+    # By default, forgeojo saves secrets to app.ini, and it runs as the 'git' user, which has no access
+    # (it dies with "save ... failed: permission denied") - so, generate the secrets and pipe them to places
+    # user: git can access
+    - name: Generate the secrets
+      ansible.builtin.shell: "/usr/local/bin/forgejo generate secret {{ item.kind }} > {{ forgejo_config_dir }}/{{ item.file }}"
+      args:
+        creates: "{{ forgejo_config_dir }}/{{ item.file }}" # detect if we've already done this and just use those
+      loop:
+        - { kind: SECRET_KEY, file: secret_key }
+        - { kind: INTERNAL_TOKEN, file: internal_token }
+        - { kind: JWT_SECRET, file: jwt_secret }
+
+    - name: Restrict the secret files to root and the git group
+      ansible.builtin.file:
+        path: "{{ forgejo_config_dir }}/{{ item }}"
+        owner: root
+        group: git
+        mode: "0640"
+      loop:
+        - secret_key
+        - internal_token
+        - jwt_secret
+
+    - name: Write app.ini
+      ansible.builtin.copy:
+        dest: "{{ forgejo_config_dir }}/app.ini"
+        owner: root
+        group: git
+        mode: "0640"
+        content: |
+          APP_NAME = Forgejo
+          RUN_USER = git
+          WORK_PATH = {{ forgejo_work_dir }}
+          RUN_MODE = prod
+
+          [server]
+          DOMAIN = {{ ansible_host }}
+          ROOT_URL = http://{{ ansible_host }}:{{ forgejo_http_port }}/
+          HTTP_ADDR = 0.0.0.0
+          HTTP_PORT = {{ forgejo_http_port }}
+          START_SSH_SERVER = true
+          SSH_DOMAIN = {{ ansible_host }}
+          SSH_PORT = {{ forgejo_ssh_port }}
+          SSH_LISTEN_PORT = {{ forgejo_ssh_port }}
+
+          [database]
+          DB_TYPE = sqlite3
+          PATH = {{ forgejo_work_dir }}/data/forgejo.db
+
+          [repository]
+          ROOT = {{ forgejo_work_dir }}/data/forgejo-repositories
+
+          [security]
+          INSTALL_LOCK = true
+          SECRET_KEY_URI = file:{{ forgejo_config_dir }}/secret_key
+          INTERNAL_TOKEN_URI = file:{{ forgejo_config_dir }}/internal_token
+
+          [oauth2]
+          JWT_SECRET_URI = file:{{ forgejo_config_dir }}/jwt_secret
+
+          [service]
+          DISABLE_REGISTRATION = true
+
+          [log]
+          MODE = console
+          LEVEL = info
+      notify: Restart forgejo
+
+    # We could have downloaded this, but ours is shorter and simple, and we can pipe in our config vars
+    - name: Install the systemd unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/forgejo.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Forgejo
+          After=network.target
+
+          [Service]
+          Type=simple
+          User=git
+          Group=git
+          WorkingDirectory={{ forgejo_work_dir }}
+          ExecStart=/usr/local/bin/forgejo web --config {{ forgejo_config_dir }}/app.ini
+          Restart=always
+          RestartSec=2s
+          Environment=USER=git HOME={{ forgejo_work_dir }} FORGEJO_WORK_DIR={{ forgejo_work_dir }}
+          AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+          [Install]
+          WantedBy=multi-user.target
+      notify:
+        - Reload systemd
+        - Restart forgejo
+
+    - name: Flush handlers so the service config is in place before starting it
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable and start Forgejo
+      ansible.builtin.systemd:
+        name: forgejo
+        enabled: true
+        state: started
+
+    - name: Wait for Forgejo to answer
+      ansible.builtin.uri:
+        url: "http://{{ ansible_host }}:{{ forgejo_http_port }}/api/healthz"
+        status_code: 200
+      delegate_to: localhost
+      become: false
+      register: health
+      retries: 12
+      delay: 5
+      until: health.status == 200
+
+    # Ansible runs as root, but we really want the git user, no shell needed, sorry su
+    - name: List existing users
+      ansible.builtin.command: "runuser -u git -- {{ forgejo_cli }} admin user list"
+      register: user_list
+      changed_when: false
+
+    - name: Create the admin user
+      ansible.builtin.command: >-
+        runuser -u git -- {{ forgejo_cli }} admin user create --admin
+        --username {{ forgejo_admin_user }}
+        --email {{ forgejo_admin_email }}
+        --password {{ forgejo_admin_password }}
+        --must-change-password=false
+      when: forgejo_admin_user not in user_list.stdout
+      no_log: true   # the password is on the command line
+
+  handlers:
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    - name: Restart forgejo
+      ansible.builtin.systemd:
+        name: forgejo
+        state: restarted

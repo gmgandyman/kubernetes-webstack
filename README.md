@@ -24,6 +24,48 @@ flowchart TD
 - Docker desktop/podman
 - Proxmox installed on a private network with static 3 open IP address available
 
+### Note on using Podman (rootless)
+Podman's rootless setup will have some extra setup that Docker does not require, because
+podman runs without requiring root access. If you don't deal with the uid/gid issues first,
+toolbox build can fail inside `apt-get` with errors like these:
+
+```
+E: setgroups 65534 failed - setgroups (1: Operation not permitted)
+E: seteuid 42 failed - seteuid (22: Invalid argument)
+W: chown to root:adm of file /var/log/apt/term.log failed - OpenLog (22: Invalid argument)
+E: Sub-process /usr/bin/dpkg returned an error code (1)
+```
+
+The real reason is that the user podman runs as has no subordinate uid/gid range, so
+containers get a user namespace with a single id (0). Then, during a compose build,
+`apt`/`dpkg` can't switch to or `chown` anything else. Check with:
+
+```bash
+podman machine ssh -- cat /etc/subuid /etc/subgid
+```
+
+An empty line is bad. You can fix it with:
+
+```
+podman machine ssh -- whoami    # the user to use below, usually "core"
+
+# Linux
+sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 $USER
+# Mac
+podman machine ssh -- 'echo "$USER:100000:65536" | sudo tee -a /etc/subuid /etc/subgid && podman system migrate'
+
+podman machine stop && podman machine start
+podman machine ssh -- cat /etc/subuid /etc/subgid
+```
+
+On a plain Linux host, run `sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 $USER`
+then `podman system migrate`. See the
+[podman rootless tutorial](https://github.com/containers/podman/blob/main/docs/tutorials/rootless_tutorial.md#etcsubuid-and-etcsubgid-configuration)
+for details.
+
+`compose run` without `--build` reuses the existing toolbox image, so an old image keeps working
+after a Dockerfile change until you rebuild it.
+
 ## Provisioning the VMs
 1. ```cp toolbox/.env.example toolbox/.env```
 2. Fill out the variables, ignore TF_VAR_ssh_public_keys for now
@@ -42,7 +84,7 @@ Node prerequisites (swap, sysctl, containerd, kubeadm/kubelet/kubectl) are alrea
 the image with packer. That leaves configuration that occurs at boot/runtime on the
 vm
 1. ```eval "$(ssh-agent -s)"```
-2. ```ssh-add /work/keys/admin/admin-ed25519```
+2. ```ssh-add /work/keys/admin/admin-p-384```
 3. ```cd /work/ansible```
 4. ```ansible-playbook playbooks/k8s-init/main.yml```
 6. ```kubectl get nodes -o wide``` should show your control-plane and 2 worker nodes
@@ -75,7 +117,7 @@ service never runs on a control-plane or storage node, preventing
 any east/west traffic across the cluster.
 
 #### HTTPRoute/TLSRoute
-Currently the Nginx reverse proxy only works over HTTPRoute (:80/:8080).
+Currently, the Nginx reverse proxy only works over HTTPRoute (:80/:8080).
 Eventually, this Nginx reverse proxy will serve as a SNI/L4 router
 for various web services running their own TLS certificates, and
 the GatewayAPI must serve traffic over TLSRoute in order to allow the
@@ -97,7 +139,15 @@ Nginx pods to run in SNI/L4 mode.
 - Open Tofu
 - Ansible
 
-### Why Packer?
+### Packer
+You can target specific build targets with packer
+```bash
+bash build-images.sh base    # generic Debian image only
+bash build-images.sh k8s     # k8s node image only
+bash build-images.sh         # both (same as "all")
+```
+
+### Why?
 Debian does not include qemu-guest-agent in their cloud-init images. This means that the
 Proxmox hypervisor will have no idea when a server is up and running, nor can it shut it down
 gracefully. Worse, Open Tofu will run for a full 15 minutes after provisioning the VM before
@@ -130,7 +180,7 @@ It generates the configuration files, stores the token, copies the token to each
 variable, and then pulls down the config file to power the user's kubectl calls from the toolbox. 
 
 ## TODO
-### Forgejo LXC
+### Forgejo VM
 ### Flux
 ### Web app
 ### Redirect layer

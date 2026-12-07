@@ -1,9 +1,10 @@
-# This qemu source boots the same genericcloud image infra/proxmox/vm-template.tf would
-# otherwise have downloaded directly, so cloud-init/package-manager/networking behavior
-# stays close to the real VM. The output of this build is the actual template disk -
-# toolbox/scripts/flatten-images.sh + infra/proxmox/vm-template.tf's
-# proxmox_virtual_environment_file resource upload it as-is.
-source "qemu" "debian_trixie" {
+# Generic Debian image for anything that just needs to be reachable by OpenTofu + Ansible:
+# sshd, python3, sudo, qemu-guest-agent, and the deploy user with the master key. No
+# workload-specific software. debian.k8s.pkr.hcl is this plus the Kubernetes node prep.
+#
+# Same qemu source shape as the k8s build (see the comments there); only the output
+# directory differs, so both can be built side by side.
+source "qemu" "debian_base" {
     iso_url = "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic-amd64.qcow2"
 
     # "latest" is a rolling pointer, so there's no stable checksum to pin against
@@ -11,9 +12,9 @@ source "qemu" "debian_trixie" {
 
     disk_image       = true
     use_backing_file = true
-    disk_size        = "10240M" # matches infra/proxmox's template_disk_size (10GB)
+    disk_size        = "10240M"
 
-    output_directory = "${var.output_root}/debian"
+    output_directory = "${var.output_root}/debian-base"
 
     # No hardware virtualization available inside the (nested) toolbox container, so this
     # will run under software emulation - slow, but accurate to the real amd64 target
@@ -42,17 +43,15 @@ locals {
 }
 
 build {
-    name = "debian-custom"
+    name = "debian-base"
     sources = [
-        "source.qemu.debian_trixie"
+        "source.qemu.debian_base"
     ]
 
-    // Cloud-init's later stages (network/hostname finalization) can still be running
-    // when Packer first connects, which can drop the SSH session mid-script if a later
-    // provisioner races with it - wait for cloud-init to fully settle first
+    // Cloud-init's later stages can still be running when Packer first connects, which can
+    // drop the SSH session mid-script - wait for it to settle first
     provisioner "shell" {
         # exit 2 = cloud-init finished but a stage hit a recoverable error - tolerate it
-        # and print the detail so we can actually see what's degraded
         valid_exit_codes = [0, 2]
         inline = [
             "cloud-init status --wait",
@@ -67,21 +66,9 @@ build {
 
         scripts = [
             "${local.debian_base_scripts_dir}/init-apt.sh",
-            "${local.debian_base_scripts_dir}/install-base-packages.sh", # installs python3, needed below
+            "${local.debian_base_scripts_dir}/install-base-packages.sh",
             "${local.debian_base_scripts_dir}/install-sshd.sh",
             "${local.debian_base_scripts_dir}/setup-nopasswd-sudo.sh"
-        ]
-    }
-
-    // Kubernetes node prerequisites (swap, sysctl, containerd, kubeadm/kubelet/kubectl)
-    // are baked into the image here
-    provisioner "ansible" {
-        playbook_file   = "${abspath(path.root)}/ansible/playbook.yml"
-        extra_arguments = [
-            "-e", "kubernetes_version=${var.kubernetes_version}",
-            "-e", "containerd_version=${var.containerd_version}",
-            "-e", "runc_version=${var.runc_version}",
-            "-e", "cni_plugins_version=${var.cni_plugins_version}"
         ]
     }
 

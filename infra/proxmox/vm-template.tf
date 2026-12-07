@@ -1,5 +1,5 @@
 locals {
-  debian_custom_image_path = "${path.module}/../../packer/output/debian/debian_trixie.qcow2"
+  debian_custom_image_path = "${path.module}/../../packer/output/debian-k8s/debian_k8s.qcow2"
 }
 
 # Our own packer-built image, not the vanilla upstream cloud image - this is what gets
